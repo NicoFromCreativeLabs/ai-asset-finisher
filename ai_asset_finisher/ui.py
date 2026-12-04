@@ -34,11 +34,17 @@ class AAF_PT_retopo(_Panel, bpy.types.Panel):
     def draw(self, context):
         s = context.scene.aaf
         col = self.layout.column()
+        box = col.box()
+        box.label(text="Clean the high-poly first")
+        box.prop(s, "source_shade_smooth")
+        box.prop(s, "source_smooth_passes")
+        box.prop(s, "source_subdivide")
         col.prop(s, "retopo_method")
         col.prop(s, "target_tris")
         col.prop(s, "max_tris")
         col.prop(s, "drop_island_pct")
         if s.retopo_method == "QUADRIFLOW":
+            col.prop(s, "try_sharp")
             col.prop(s, "preserve_sharp")
             col.prop(s, "preserve_boundary")
         col.prop(s, "fill_holes_sides")

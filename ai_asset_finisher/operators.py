@@ -28,7 +28,7 @@ class AAF_OT_retopo(_AAFOperator):
     bl_description = "Duplicate the high-poly and rebuild it as an optimized low-poly mesh"
 
     def run(self, context, s):
-        core.retopologize(context, s)
+        core.retopologize_best(context, s)
 
 
 class AAF_OT_uv(_AAFOperator):

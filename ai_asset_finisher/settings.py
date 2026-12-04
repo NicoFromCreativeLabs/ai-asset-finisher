@@ -29,6 +29,26 @@ class AAFSettings(bpy.types.PropertyGroup):
         poll=_is_mesh,
     )
 
+    # --- Source cleanup (a temporary copy of the high-poly; the original is not changed) ---
+    source_shade_smooth: BoolProperty(
+        name="Shade smooth high-poly",
+        description="Shade the high-poly smoothly before remeshing and baking, keeping creases sharper than the smooth "
+        "shading angle. Without this a flat-shaded mesh bakes every triangle facet into the normal map",
+        default=True,
+    )
+    source_smooth_passes: IntProperty(
+        name="Smoothing passes",
+        description="Volume-preserving smoothing of the high-poly, to keep ripples and dents out of the normal map. "
+        "About 5 is light, 15 medium, 40 strong (which also softens real detail). 0 disables",
+        default=0, min=0, max=100,
+    )
+    source_subdivide: IntProperty(
+        name="Pre-subdivide",
+        description="Catmull-Clark subdivision levels applied to the high-poly (after smoothing), which rounds off "
+        "its facets. Each level is about 4x the faces. 0 disables",
+        default=0, min=0, max=2,
+    )
+
     # --- Retopology ---
     retopo_method: EnumProperty(
         name="Method",
@@ -52,6 +72,12 @@ class AAFSettings(bpy.types.PropertyGroup):
         name="Drop debris below %",
         description="Delete disconnected fragments smaller than this % of the largest piece (scan floaters, AI debris). 0 disables",
         default=0.5, min=0.0, max=50.0,
+    )
+    try_sharp: BoolProperty(
+        name="Also try sharp-edge remesh",
+        description="Remesh twice (free flow, and following sharp creases) and keep whichever loses less detail. "
+        "Takes up to about twice as long",
+        default=True,
     )
     preserve_sharp: BoolProperty(name="Preserve sharp edges", default=False)
     preserve_boundary: BoolProperty(name="Preserve boundaries", default=False)
@@ -145,7 +171,12 @@ class AAFSettings(bpy.types.PropertyGroup):
     )
     export_format: EnumProperty(
         name="Export",
-        items=[("NONE", "None", ""), ("GLB", "glTF binary (.glb)", ""), ("FBX", "FBX (.fbx)", "")],
+        items=[
+            ("NONE", "None", ""),
+            ("GLB", "glTF binary (.glb)", "Triangles only: the format cannot store quads"),
+            ("FBX", "FBX (.fbx)", "Keeps quads"),
+            ("OBJ", "Wavefront (.obj)", "Keeps quads"),
+        ],
         default="NONE",
     )
     hide_high: BoolProperty(name="Hide high-poly when done", default=True)

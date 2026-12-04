@@ -1,6 +1,14 @@
-"""Pipeline: retopology -> seams/UV -> bake high->low -> rebuild material -> export."""
+"""Pipeline: source cleanup -> retopology -> seams/UV -> bake high->low -> rebuild material -> export."""
+import contextlib
+import heapq
+import itertools
+import json
 import math
 import os
+import shutil
+import subprocess
+import tempfile
+import time
 
 import bmesh
 import bpy
@@ -11,6 +19,13 @@ PREFIX = "AAF"
 # so decimate first. The collapse pass preserves the shape well enough to remesh from.
 PREDECIMATE_ABOVE = 150_000
 PREDECIMATE_TO = 120_000
+# Pre-subdivision multiplies the face count by about 4 per level; never build a source bigger than this.
+SUBDIVIDE_LIMIT = 2_000_000
+# Before smoothing, edges longer than this fraction of the object size are split (see _split_long_edges).
+SMOOTH_EDGE_FRACTION = 1 / 180
+SPLIT_LIMIT = 600_000
+DEGENERATE_FRACTION = 0.1  # of the split length: shorter edges are collapsed before smoothing
+SOURCE_SETTINGS = ("source_shade_smooth", "source_smooth_passes", "source_subdivide")
 
 
 def log(msg):
@@ -55,8 +70,172 @@ def get_low(s):
     return low
 
 
+# --------------------------------------------------------------------------- 0. source cleanup
+# Whatever the high-poly looks like is what gets baked into the normal map: the facets of a flat-shaded import
+# (AI meshes usually carry no normals), and the ripples and dents of the generated surface. These options remove
+# them from a temporary copy, which both the remesher and the baker then use. The original is never modified.
+def _collapse_short_edges(bm, length):
+    """Merge the two ends of every edge shorter than `length`, except where that would pinch the surface into
+    non-manifold geometry (the ends may share only the two corners opposite the edge)."""
+    for _ in range(60):  # clusters of tiny edges take several rounds
+        taken, batch = set(), []
+        for e in bm.edges:
+            if len(e.link_faces) != 2 or e.calc_length() >= length:
+                continue
+            a, b = e.verts
+            if a.is_boundary and b.is_boundary:
+                continue
+            ring_a = {x.other_vert(a) for x in a.link_edges}
+            ring_b = {x.other_vert(b) for x in b.link_edges}
+            ring = ring_a | ring_b
+            if len(ring) > 4 and len(ring_a & ring_b) == 2 and ring.isdisjoint(taken):  # batched collapses must not touch
+                taken |= ring
+                batch.append(e)
+        if not batch:
+            break
+        bmesh.ops.collapse(bm, edges=batch, uvs=True)
+
+
+def _split_long_edges(obj, length):
+    """Cut long edges until the triangles are of comparable size. Decimated AI meshes are full of long slivers,
+    and smoothing those turns an even surface into a string of beads. Splitting keeps shape and UVs as they are.
+    Always halving the longest remaining edge keeps the new triangles well shaped."""
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bmesh.ops.triangulate(bm, faces=bm.faces[:])
+    # microscopic triangles would be turned inside out by the first smoothing pass and shade as dark specks
+    _collapse_short_edges(bm, length * DEGENERATE_FRACTION)
+    bmesh.ops.triangulate(bm, faces=bm.faces[:])
+    queue = []
+    order = itertools.count()
+
+    def offer(edge):
+        size = edge.calc_length()
+        if size > length:
+            heapq.heappush(queue, (-size, next(order), edge))
+
+    for e in bm.edges:
+        offer(e)
+    faces = len(bm.faces)
+    while queue and faces < SPLIT_LIMIT:
+        edge = heapq.heappop(queue)[2]
+        if not edge.is_valid or edge.calc_length() <= length:
+            continue
+        sides = list(edge.link_faces)
+        _, middle = bmesh.utils.edge_split(edge, edge.verts[0], 0.5)
+        for face in sides:
+            loop = next(lp for lp in face.loops if lp.vert == middle)
+            bmesh.utils.face_split(face, middle, loop.link_loop_next.link_loop_next.vert)
+            faces += 1
+        for e in middle.link_edges:
+            offer(e)
+    bm.to_mesh(obj.data)
+    bm.free()
+    obj.data.update()
+
+
+def _taubin_smooth(me, passes):
+    """Volume-preserving smoothing (a shrinking step, then a slightly stronger inflating one), so ripples go
+    without the object getting thinner. Vertices on open borders stay where they are."""
+    import numpy as np
+
+    n = len(me.vertices)
+    co = np.empty(n * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(n, 3).astype(np.float64)
+    ends = np.empty(len(me.edges) * 2, np.int32)
+    me.edges.foreach_get("vertices", ends)
+    ends = ends.reshape(-1, 2)
+    corners = np.empty(len(me.loops), np.int32)
+    me.loops.foreach_get("edge_index", corners)
+    a, b = ends[:, 0], ends[:, 1]
+    degree = np.bincount(ends.ravel(), minlength=n).astype(np.float64)
+    move = degree > 0
+    move[ends[np.bincount(corners, minlength=len(me.edges)) != 2].ravel()] = False
+    for _ in range(passes):
+        for factor in (0.5, -0.53):
+            total = np.stack(
+                [np.bincount(a, co[b, k], n) + np.bincount(b, co[a, k], n) for k in range(3)], axis=1
+            )
+            co[move] += factor * (total[move] / degree[move, None] - co[move])
+    me.vertices.foreach_set("co", co.astype(np.float32).ravel())
+    me.update()
+
+
+def _clean_source(obj, s):
+    select_only(obj)
+    if obj.data.has_custom_normals:  # they describe the old surface
+        bpy.ops.mesh.customdata_custom_splitnormals_clear()
+    before = len(obj.data.polygons)
+    # glTF splits vertices along UV seams and hard edges: weld them, or smoothing would tear the surface open
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=world_diag(obj) * max(s.weld_fraction, 1e-6))
+    bm.to_mesh(obj.data)
+    bm.free()
+    obj.data.update()
+    done = []
+    if s.source_smooth_passes > 0:
+        _split_long_edges(obj, world_diag(obj) * SMOOTH_EDGE_FRACTION)
+        _taubin_smooth(obj.data, s.source_smooth_passes)
+        done.append(f"{s.source_smooth_passes} smoothing passes")
+    levels = s.source_subdivide
+    while levels and len(obj.data.polygons) * 4**levels > SUBDIVIDE_LIMIT:
+        levels -= 1
+    if levels != s.source_subdivide:
+        log(f"The mesh is already very dense: pre-subdivision limited to {levels} level(s)")
+    if levels:
+        select_only(obj)
+        mod = obj.modifiers.new("AAF_subdivide", "SUBSURF")
+        mod.subdivision_type = "CATMULL_CLARK"
+        mod.levels = mod.render_levels = levels
+        mod.uv_smooth = "NONE"  # the source textures must stay exactly where they were
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+        done.append(f"subdivided x{levels}")
+    if s.source_shade_smooth:
+        select_only(obj)
+        bpy.ops.object.shade_smooth()
+        try:  # real creases stay hard, by the same angle as on the low-poly
+            bpy.ops.object.shade_smooth_by_angle(angle=s.smooth_angle)
+        except (RuntimeError, AttributeError):
+            pass
+        done.append("shade smooth")
+    log(f"Source cleanup ({', '.join(done) or 'welded'}): {before:,} -> {len(obj.data.polygons):,} faces")
+
+
+@contextlib.contextmanager
+def prepared_source(context, s, high):
+    """The mesh to remesh and bake from: `high` itself, or a cleaned-up temporary copy of it."""
+    if not (s.source_shade_smooth or s.source_smooth_passes or s.source_subdivide):
+        yield high
+        return
+    ensure_object_mode()
+    deps = context.evaluated_depsgraph_get()
+    mesh = bpy.data.meshes.new_from_object(high.evaluated_get(deps), preserve_all_data_layers=True, depsgraph=deps)
+    source = high.copy()
+    source.data = mesh
+    source.name = f"{high.name}.aaf_source"
+    source.modifiers.clear()  # already applied in the copied mesh
+    source.constraints.clear()
+    source.matrix_world = high.matrix_world.copy()
+    context.scene.collection.objects.link(source)
+    source.hide_set(False)
+    source.hide_render = False
+    was_hidden = high.hide_render
+    high.hide_render = True  # it overlaps the copy and would shadow it in the ambient occlusion bake
+    try:
+        _clean_source(source, s)
+        yield source
+    finally:
+        high.hide_render = was_hidden
+        mesh = source.data
+        bpy.data.objects.remove(source, do_unlink=True)
+        if mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+
+
 # --------------------------------------------------------------------------- 1. retopology
-def _duplicate_as_low(high):
+def _duplicate_as_low(high, source):
     name = f"{high.name}_low"
     old = bpy.data.objects.get(name)
     if old is not None:
@@ -64,8 +243,8 @@ def _duplicate_as_low(high):
         bpy.data.objects.remove(old, do_unlink=True)
         if mesh and mesh.users == 0:
             bpy.data.meshes.remove(mesh)
-    low = high.copy()
-    low.data = high.data.copy()
+    low = source.copy()
+    low.data = source.data.copy()
     low.name = name
     low.data.name = name
     for coll in high.users_collection:
@@ -258,11 +437,25 @@ def quality_report(low, high_eval_obj):
     }
 
 
+def report_text(rep):
+    return (
+        f"{rep['tris']:,} tris / {rep['faces']:,} faces ({rep['quads']:,} quads, {rep['ngons']} ngons); "
+        f"{rep['non_manifold_edges']} non-manifold edges; "
+        f"deviation mean {rep['mean_dev_pct']:.2f}% p99 {rep['p99_dev_pct']:.2f}% max {rep['max_dev_pct']:.2f}%; "
+        f"detail lost mean {rep['loss_mean_pct']:.2f}% p99 {rep['loss_p99_pct']:.2f}%"
+    )
+
+
 def retopologize(context, s):
     high = get_high(context, s)
+    with prepared_source(context, s, high) as source:
+        return _retopologize(context, s, high, source)
+
+
+def _retopologize(context, s, high, source):
     cap = int(s.max_tris)
     target = min(int(s.target_tris), cap)
-    low = _duplicate_as_low(high)
+    low = _duplicate_as_low(high, source)
     s.high_obj = high
     s.low_obj = low
     select_only(low)
@@ -327,18 +520,127 @@ def retopologize(context, s):
     except (RuntimeError, AttributeError):
         pass
 
-    rep = quality_report(low, high)
-    s.report = (
-        f"{rep['tris']:,} tris / {rep['faces']:,} faces ({rep['quads']:,} quads, {rep['ngons']} ngons); "
-        f"{rep['non_manifold_edges']} non-manifold edges; "
-        f"deviation mean {rep['mean_dev_pct']:.2f}% p99 {rep['p99_dev_pct']:.2f}% max {rep['max_dev_pct']:.2f}%; "
-        f"detail lost mean {rep['loss_mean_pct']:.2f}% p99 {rep['loss_p99_pct']:.2f}%"
-    )
+    # remembered with the mesh, so a later re-bake (the app's UV editor) cleans the source the same way
+    for key in SOURCE_SETTINGS:
+        low[f"aaf_{key}"] = int(getattr(s, key))
+
+    rep = quality_report(low, source)
+    s.report = report_text(rep)
     low["aaf_loss_p99"] = rep["loss_p99_pct"]
     low["aaf_non_manifold"] = rep["non_manifold_edges"]
     s.status = f"Retopology: {n0:,} -> {rep['tris']:,} tris ({method_used})"
     log(s.status)
     log(s.report)
+    return low
+
+
+# --------------------------------------------------------------------------- 1b. best of two remeshes
+VARIANT_NAME = "aaf_variant_sharp"
+_VARIANT_SETTINGS = (
+    "retopo_method", "target_tris", "max_tris", "drop_island_pct", "preserve_boundary",
+    "weld_fraction", "fill_holes_sides", "triangulate", "smooth_angle",
+)
+
+
+def save_mesh_object(obj, path, name):
+    """Write only this object's geometry (no materials, modifiers or parent) to a .blend file."""
+    copy = obj.copy()
+    copy.data = obj.data.copy()
+    copy.parent = None
+    copy.matrix_world = obj.matrix_world.copy()
+    copy.modifiers.clear()
+    copy.constraints.clear()
+    copy.data.materials.clear()
+    original = obj.name
+    obj.name = f"{original}.aaf_tmp"
+    copy.name = name
+    try:
+        bpy.data.libraries.write(path, {copy}, fake_user=True)
+    finally:
+        mesh = copy.data
+        bpy.data.objects.remove(copy, do_unlink=True)
+        if mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+        obj.name = original
+
+
+def load_mesh_object(context, path, name):
+    with bpy.data.libraries.load(path) as (data_from, data_to):
+        data_to.objects = [n for n in data_from.objects if n == name]
+    for obj in data_to.objects:
+        if obj is not None:
+            obj.use_fake_user = False
+            context.scene.collection.objects.link(obj)
+            return obj
+    raise RuntimeError(f"'{name}' was not found in {os.path.basename(path)}")
+
+
+def retopologize_best(context, s, on_stage=None):
+    """Two quad remeshes: free flow, and one that follows sharp creases; keep the one that loses the least of the
+    original's detail (hard-surface parts like grilles and panel lines need the second). Quadriflow can hang
+    forever with sharp edges on, so that variant runs in its own Blender process, in parallel, with a time limit.
+    The add-on panel and the CreativelabsStudio app both use this, so they produce the same mesh."""
+    if s.retopo_method != "QUADRIFLOW" or not s.try_sharp or s.preserve_sharp:
+        return retopologize(context, s)
+    high = get_high(context, s)
+    s.high_obj = high
+    with prepared_source(context, s, high) as source:
+        return _best_of_two(context, s, high, source, on_stage)
+
+
+def _best_of_two(context, s, high, source, on_stage):
+    tmp = tempfile.mkdtemp(prefix="aaf_variant_")
+    src, out, cfg = (os.path.join(tmp, n) for n in ("high.blend", "sharp.blend", "settings.json"))
+    child = None
+    try:
+        save_mesh_object(source, src, "aaf_variant_source")
+        with open(cfg, "w", encoding="utf-8") as f:
+            json.dump({k: getattr(s, k) for k in _VARIANT_SETTINGS}, f)
+        worker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "variant_worker.py")
+        child = subprocess.Popen(
+            [bpy.app.binary_path, "-b", "--factory-startup", "--python", worker, "--", src, out, cfg],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        t0 = time.time()
+        free = _retopologize(context, s, high, source)
+        free.name = "aaf_candidate_free"
+        candidates = [(float(free["aaf_loss_p99"]), int(free["aaf_non_manifold"]), False, free, s.report)]
+        if on_stage:
+            on_stage("retopology (sharp-edge variant)")
+        try:
+            child.wait(timeout=max(45.0, 2.0 * (time.time() - t0)))
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+            log("Sharp-edge remesh took too long; keeping the free-flow remesh")
+        if child.returncode == 0 and os.path.exists(out):
+            cand = load_mesh_object(context, out, VARIANT_NAME)
+            rep = quality_report(cand, source)  # re-measured here, against this process's high-poly
+            cand["aaf_loss_p99"] = rep["loss_p99_pct"]
+            for key in SOURCE_SETTINGS:
+                cand[f"aaf_{key}"] = int(getattr(s, key))
+            candidates.append((rep["loss_p99_pct"], rep["non_manifold_edges"], True, cand, report_text(rep)))
+    finally:
+        if child is not None and child.poll() is None:
+            child.kill()
+            child.wait()
+        shutil.rmtree(tmp, ignore_errors=True)
+    candidates.sort(key=lambda c: (c[0] * (1.0 + 0.02 * c[1]), c[2]))
+    loss, _non_manifold, sharp, low, report = candidates[0]
+    for c in candidates[1:]:
+        mesh = c[3].data
+        bpy.data.objects.remove(c[3], do_unlink=True)
+        if mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+    low.name = f"{high.name}_low"
+    low.data.name = low.name
+    s.low_obj, s.report = low, report
+    kind = "sharp-edge" if sharp else "free-flow"
+    s.status = f"Retopology: {count_tris(low):,} tris ({kind} quad remesh)"
+    log(f"Kept the {kind} remesh (detail lost p99 {loss:.2f}%)")
+    low["aaf_sharp"] = sharp
+    select_only(low)
     return low
 
 
@@ -454,8 +756,7 @@ def build_uvs(context, s):
         bpy.ops.object.modifier_apply(modifier=mod.name)
         select_only(low)
 
-    # Keep a gap between islands at least as wide as the bake padding.
-    margin = max(s.uv_margin, (s.margin_px * 1.0) / float(s.resolution))
+    margin = _uv_margin(s)
 
     ts = context.scene.tool_settings
     prev_sync = ts.use_uv_select_sync
@@ -481,10 +782,7 @@ def build_uvs(context, s):
         bpy.ops.mesh.select_all(action="SELECT")
         # 3. ... and unwrap properly across them. Smart-project islands are flat
         # projections and stretch on curved surfaces; a real unwrap does not.
-        bpy.ops.uv.select_all(action="SELECT")
-        bpy.ops.uv.unwrap(method=s.unwrap_method, fill_holes=True, correct_aspect=True, margin=margin)
-        bpy.ops.uv.average_islands_scale()
-        bpy.ops.uv.pack_islands(rotate=True, margin=margin)
+        _unwrap_and_pack(s, margin)
     finally:
         bpy.ops.object.mode_set(mode="OBJECT")
         ts.use_uv_select_sync = prev_sync
@@ -493,6 +791,80 @@ def build_uvs(context, s):
     s.status = f"UV: {seams:,} seam edges, margin {margin:.4f}"
     log(s.status)
     return uv_report(low)
+
+
+def _uv_margin(s):
+    # Keep a gap between islands at least as wide as the bake padding.
+    return max(s.uv_margin, (s.margin_px * 1.0) / float(s.resolution))
+
+
+def _unwrap_and_pack(s, margin):
+    """Edit mode, all faces selected: unwrap along the seams, even out texel density, pack."""
+    bpy.ops.uv.select_all(action="SELECT")
+    bpy.ops.uv.unwrap(method=s.unwrap_method, fill_holes=True, correct_aspect=True, margin=margin)
+    bpy.ops.uv.average_islands_scale()
+    bpy.ops.uv.pack_islands(rotate=True, margin=margin)
+
+
+def set_seams(obj, pairs):
+    """Replace all seams with the edges given as vertex-index pairs. Returns how many pairs matched no edge."""
+    me = obj.data
+    by_verts = {tuple(sorted(e.vertices)): e for e in me.edges}
+    for e in me.edges:
+        e.use_seam = False
+    missing = 0
+    for a, b in pairs:
+        edge = by_verts.get((min(a, b), max(a, b)))
+        if edge is None:
+            missing += 1
+        else:
+            edge.use_seam = True
+    return missing
+
+
+def unwrap_from_seams(context, s):
+    """Unwrap and pack the low-poly along the seams it already has (hand-placed or edited)."""
+    low = get_low(s)
+    select_only(low)
+    me = low.data
+    while me.uv_layers:
+        me.uv_layers.remove(me.uv_layers[0])
+    me.uv_layers.new(name="UVMap")
+    ts = context.scene.tool_settings
+    prev_sync = ts.use_uv_select_sync
+    ts.use_uv_select_sync = True
+    try:
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_mode(type="FACE")
+        bpy.ops.mesh.select_all(action="SELECT")
+        _unwrap_and_pack(s, _uv_margin(s))
+    finally:
+        bpy.ops.object.mode_set(mode="OBJECT")
+        ts.use_uv_select_sync = prev_sync
+    s.status = f"UV: unwrapped along {sum(1 for e in low.data.edges if e.use_seam):,} seam edges"
+    log(s.status)
+    return uv_report(low)
+
+
+def topology(obj):
+    """Polygons, UVs and seams as plain data, in glTF (Y-up) coordinates, so a viewer can show the real quads."""
+    me = obj.data
+    mw = obj.matrix_world
+    verts = []
+    for v in me.vertices:
+        p = mw @ v.co
+        verts.append([round(p.x, 5), round(p.z, 5), round(-p.y, 5)])
+    uv = me.uv_layers.active.data if me.uv_layers.active else None
+    uvs = []
+    if uv is not None:
+        for poly in me.polygons:
+            uvs.append([round(c, 5) for i in poly.loop_indices for c in uv[i].uv])
+    return {
+        "verts": verts,
+        "faces": [list(p.vertices) for p in me.polygons],
+        "uvs": uvs,
+        "seams": [list(e.vertices) for e in me.edges if e.use_seam],
+    }
 
 
 def uv_report(obj):
@@ -704,6 +1076,30 @@ def _bake_one(context, s, high, low, mat, name, img, bake_type, socket=None, ext
     return node
 
 
+def _bake_maps(context, s, high, low, mat, images, nodes):
+    size = int(s.resolution)
+    cleanup = _ensure_high_material(high)
+    try:
+        plan = []
+        if s.bake_basecolor:
+            plan.append(("basecolor", "sRGB", "EMIT", "Base Color"))
+        if s.bake_roughness:
+            plan.append(("roughness", "Non-Color", "EMIT", "Roughness"))
+        if s.bake_metallic:
+            plan.append(("metallic", "Non-Color", "EMIT", "Metallic"))
+        if s.bake_ao:
+            plan.append(("ao", "Non-Color", "AO", None))
+        if s.bake_normal:
+            plan.append(("normal", "Non-Color", "NORMAL", None))
+
+        for key, cs, bake_type, socket in plan:
+            img = _new_image(f"{low.name}_{key}", size, cs)
+            nodes[key] = _bake_one(context, s, high, low, mat, f"{key}", img, bake_type, socket)
+            images[key] = img
+    finally:
+        cleanup()
+
+
 def bake_textures(context, s):
     high = get_high(context, s)
     low = get_low(s)
@@ -721,28 +1117,10 @@ def bake_textures(context, s):
     low.data.materials.clear()
     low.data.materials.append(mat)
 
-    cleanup = _ensure_high_material(high)
     images = {}
     nodes = {}
-    try:
-        plan = []
-        if s.bake_basecolor:
-            plan.append(("basecolor", "sRGB", "EMIT", "Base Color"))
-        if s.bake_roughness:
-            plan.append(("roughness", "Non-Color", "EMIT", "Roughness"))
-        if s.bake_metallic:
-            plan.append(("metallic", "Non-Color", "EMIT", "Metallic"))
-        if s.bake_ao:
-            plan.append(("ao", "Non-Color", "AO", None))
-        if s.bake_normal:
-            plan.append(("normal", "Non-Color", "NORMAL", None))
-
-        for key, cs, bake_type, socket in plan:
-            img = _new_image(f"{base}_{key}", size, cs)
-            nodes[key] = _bake_one(context, s, high, low, mat, f"{key}", img, bake_type, socket)
-            images[key] = img
-    finally:
-        cleanup()
+    with prepared_source(context, s, high) as source:
+        _bake_maps(context, s, source, low, mat, images, nodes)
 
     # --- rebuild a clean material on the optimized asset
     for key, node in nodes.items():
@@ -797,9 +1175,12 @@ def export_asset(context, s):
         raise RuntimeError("Set a texture folder (or save the .blend) so there is somewhere to export to.")
     os.makedirs(out, exist_ok=True)
     select_only(low)
-    if s.export_format == "GLB":
+    if s.export_format == "GLB":  # glTF can only store triangles; use FBX or OBJ to keep the quads
         path = os.path.join(out, f"{low.name}.glb")
         bpy.ops.export_scene.gltf(filepath=path, export_format="GLB", use_selection=True)
+    elif s.export_format == "OBJ":
+        path = os.path.join(out, f"{low.name}.obj")
+        bpy.ops.wm.obj_export(filepath=path, export_selected_objects=True, export_pbr_extensions=True, path_mode="STRIP")
     else:
         path = os.path.join(out, f"{low.name}.fbx")
         bpy.ops.export_scene.fbx(filepath=path, use_selection=True, path_mode="COPY", embed_textures=True)
@@ -808,7 +1189,7 @@ def export_asset(context, s):
 
 
 def run_all(context, s):
-    retopologize(context, s)
+    retopologize_best(context, s)
     report = build_uvs(context, s)
     bake_textures(context, s)
     path = export_asset(context, s)

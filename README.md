@@ -6,10 +6,12 @@ AI generators (Hunyuan3D, Meshy, TRELLIS, Tripo…) and photoscans give you dens
 
 ## What it does
 
-1. **Clean retopology** (the headline). Cleans the mesh, removes floating debris, then remeshes with Quadriflow to a triangle budget (default 12K, hard cap 15K). If Quadriflow refuses the mesh, it rebuilds a watertight surface and tries again, and only falls back to plain decimation as a last resort. A quality report tells you triangles, quads, n-gons, non-manifold edges, the shape deviation from the original and how much of the original's detail was lost.
+1. **Clean retopology** (the headline). Cleans the mesh, removes floating debris, then remeshes with Quadriflow to a triangle budget (default 12K, hard cap 15K). It remeshes twice (free flow, and following sharp creases) and keeps the one that loses less of the original's detail. If Quadriflow refuses the mesh, it rebuilds a watertight surface and tries again, and only falls back to plain decimation as a last resort. A quality report tells you triangles, quads, n-gons, non-manifold edges, the shape deviation from the original and how much of the original's detail was lost.
 2. **Seams and UVs.** Angle-based seams, then merges the tiny slivers into their neighbours (a typical result is 15 to 20 islands instead of 50 to 120), with uniform texel density and packing.
 3. **Bake.** Normal, base colour, roughness, metallic and AO from the high-poly into the new UVs (Cycles, GPU if available).
-4. **Export.** GLB and FBX with a clean PBR material, plus the PNG maps.
+
+   *Source cleanup* keeps the flaws of a generated mesh out of those maps: it shades the high-poly smooth, and can smooth its surface and pre-subdivide it, on a temporary copy used for both the remesh and the bake.
+4. **Export.** FBX or OBJ (quads) or GLB (triangles only, the format cannot store quads) with a clean PBR material, plus the PNG maps.
 
 The original mesh is never touched: the result is a new `<name>_low` object.
 
@@ -65,9 +67,21 @@ About two minutes of work, most of it waiting for Blender.
 
 | Step | What it does | Settings you will actually touch |
 | --- | --- | --- |
-| **1. Retopology** | Cleans the mesh, drops floating debris, rebuilds it as quads with Quadriflow | **Target triangles** (12,000 default) and **Hard cap** (15,000). Lower them for mobile or web, raise them for hero assets. Tick *Preserve sharp edges* for hard-surface parts |
+| **1. Retopology** | Cleans the mesh, drops floating debris, rebuilds it as quads with Quadriflow | **Target triangles** (12,000 default) and **Hard cap** (15,000). Lower them for mobile or web, raise them for hero assets. *Also try sharp-edge remesh* (on by default) picks the better of two results; turn it off to go faster |
 | **2. Seams & UV** | Cuts seams on sharp angles, merges the tiny slivers, unwraps and packs | **Island angle** (larger angle means fewer, bigger islands) and **Island margin** |
 | **3. Bake** | Bakes normal, base colour, roughness, metallic and AO from the original into the new UVs | **Texture size** (1K to 8K, 2K default) and **Samples** |
+
+**Facets or bumps in the normal map?** The bake records the high-poly exactly as it looks. AI-generated meshes usually carry no normals, so Blender shows them flat shaded, and every facet ends up in the map. In **1. Retopology**, under **Clean the high-poly first**:
+
+| Setting | What it removes | Notes |
+| --- | --- | --- |
+| **Shade smooth high-poly** (on by default) | The facet stripes of a flat-shaded import | Edges sharper than **Smooth shading angle** stay hard |
+| **Smoothing passes** (0 = off) | Ripples, dents and noise | About 5 light, 15 medium, 40 strong. Volume preserving: the object does not get thinner. Fine detail softens as you go higher |
+| **Pre-subdivide** (0 to 2) | The remaining angular silhouette | Catmull-Clark after smoothing. It rounds off corners and takes much longer on dense meshes |
+
+Your original object is never changed. Set these before retopologizing, and keep them for the bake.
+
+![A stool optimized four ways, with its normal maps: without cleanup the facets are baked in; shade smooth, smoothing and subdivision progressively remove them](docs/source-cleanup.png)
 
 **4. Read the quality report.** When it finishes, the panel tells you what you got. You want **0 n-gons**, **0 non-manifold edges** and a small **deviation** (anything under about 0.1% means the shape is faithful to the original).
 
@@ -79,7 +93,7 @@ About two minutes of work, most of it waiting for Blender.
 | --- | --- |
 | ![Sneaker wireframe, quad retopology above and original mesh below](docs/sneaker-wireframe-before-after.png) | ![Sneaker with baked textures, low-poly above and original below](docs/sneaker-textured-before-after.png) |
 
-**6. Export.** In **Output** choose a folder (or save the .blend, and it exports next to it) and a format: **GLB**, **FBX** or both. If a format is chosen before you click Run Full Pipeline, the export happens automatically; otherwise click **Export** afterwards. You get the model with a clean PBR material plus the PNG maps, ready for Unity, Unreal, Godot or the web.
+**6. Export.** In **Output** choose a folder (or save the .blend, and it exports next to it) and a format: **FBX** or **OBJ** to keep the quads, or **GLB** (always triangles). If a format is chosen before you click Run Full Pipeline, the export happens automatically; otherwise click **Export** afterwards. You get the model with a clean PBR material plus the PNG maps, ready for Unity, Unreal, Godot or the web.
 
 **If something goes wrong**
 - *Quadriflow fails or gives triangles:* the add-on already rebuilds a watertight surface and retries on its own. If the result is still not what you want, raise **Fill holes up to** or lower the target triangles.
@@ -92,14 +106,14 @@ Prefer no clicking? See *Headless / batch* below.
 ## Headless / batch
 
 ```bash
-blender -b --factory-startup --python cli/optimize_asset.py -- in.glb out_dir 12000 15000 2048
+blender -b --factory-startup --python cli/optimize_asset.py -- in.glb out_dir 12000 15000 2048 1 0 0
 ```
 
-Arguments: input mesh (GLB/GLTF/OBJ), output folder, target triangles, hard cap, texture size. It prints `[STAGE] name fraction` lines and a final `[RESULT] {json}` line, which is how our own [CreativelabsStudio](https://github.com/NicoFromCreativeLabs/CreativelabsStudio) desktop app drives it. The CLI runs two remeshes (free flow and sharp-edge, the second in a separate Blender process with a time limit) and keeps the one that loses less detail.
+Arguments: input mesh (GLB/GLTF/OBJ), output folder, target triangles, hard cap, texture size, then optionally the source cleanup: shade smooth (0/1), smoothing passes, subdivision levels. It prints `[STAGE] name fraction` lines and a final `[RESULT] {json}` line, which is how our own [CreativelabsStudio](https://github.com/NicoFromCreativeLabs/CreativelabsStudio) desktop app drives it. Like the panel, it runs two remeshes (free flow and sharp-edge, the second in a separate Blender process with a time limit) and keeps the one that loses less detail. It writes FBX and OBJ (quads), GLB and the maps. `cli/unwrap_asset.py` unwraps that result again along seams you give it, and rebakes.
 
 ## Settings worth knowing
 
-Target triangles, hard cap, drop-debris %, preserve sharp edges / boundaries, hole-fill size, weld distance, smooth angle, triangulate, UV island angle, UV island margin, bake texture size and samples. (The island cap, `uv_max_islands`, is set from Python or the CLI.)
+Target triangles, hard cap, source cleanup (shade smooth, smoothing passes, pre-subdivide), drop-debris %, preserve sharp edges / boundaries, hole-fill size, weld distance, smooth angle, triangulate, UV island angle, UV island margin, bake texture size and samples. (The island cap, `uv_max_islands`, is set from Python or the CLI.)
 
 ## Build the zip yourself
 
