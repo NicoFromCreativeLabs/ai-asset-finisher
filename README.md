@@ -133,4 +133,4 @@ GPL-3.0-or-later, as required for Blender add-ons that use the `bpy` API. See `L
 
 ---
 
-CREATIVELABSGTO · MEXICO, PARIS · <https://creativelabsgto.com>
+CREATIVELABSGTO · <https://creativelabsgto.com>
